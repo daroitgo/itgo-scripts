@@ -22,7 +22,7 @@ set -o pipefail 2>/dev/null || true
 #   - status -r refreshes BOTH caches on demand
 # ==========================================================
 
-VERSION="3.12.33"
+VERSION="3.12.34"
 MODE="install"
 TARGET_USER="itgo"
 
@@ -1396,8 +1396,9 @@ box_to_array() {
 render_two_boxes() {
   local title1="$1" body1="$2" title2="$3" body2="$4" cols="$5"
   local gap=2 width left_count right_count max_lines i
-  if ((cols >= 120)); then
+  if ((cols >= 110)); then
     width="$(( (cols - gap) / 2 ))"
+    ((width > 64)) && width=64
     box_to_array left_box "$title1" "$width" "$body1"
     box_to_array right_box "$title2" "$width" "$body2"
     left_count="${#left_box[@]}"
@@ -1409,6 +1410,7 @@ render_two_boxes() {
     done
   else
     width="$cols"
+    ((width > 90)) && width=90
     render_box "$title1" "$width" "$body1"
     echo
     render_box "$title2" "$width" "$body2"
@@ -1553,10 +1555,14 @@ app_service_record() {
 setup_box_chars
 cols="$(terminal_width)"
 dashboard_w="$cols"
+((dashboard_w > 132)) && dashboard_w=132
 ((dashboard_w < 40)) && dashboard_w=40
 panel_w="$dashboard_w"
-if ((dashboard_w >= 120)); then
+if ((dashboard_w >= 110)); then
   panel_w="$(( (dashboard_w - 2) / 2 ))"
+  ((panel_w > 64)) && panel_w=64
+else
+  ((panel_w > 90)) && panel_w=90
 fi
 panel_inner="$((panel_w - 4))"
 
@@ -1600,7 +1606,7 @@ fi
 firewall_body="${firewall_body%$'\n'}"
 
 echo
-render_two_boxes "SERVER ${collected:-UNKNOWN}" "$server_body" "FIREWALL" "$firewall_body" "$cols"
+render_two_boxes "SERVER ${collected:-UNKNOWN}" "$server_body" "FIREWALL" "$firewall_body" "$dashboard_w"
 
 modules_body=""
 modules_body+="$(printf "%-11s %-4s %-8s %-8s %s" "MODULE" "INST" "LOCAL" "GITHUB" "STATE")"$'\n'
@@ -1682,10 +1688,11 @@ tools_body+="$(component_row "apache-clean" "$apache_clean_component" "$apache_c
 tools_body+="$(component_row "db-install" "$db_install_component" "$db_install_details")"
 
 echo
-render_two_boxes "MODULES" "$modules_body" "TOOLS / COMPONENTS" "$tools_body" "$cols"
+render_two_boxes "MODULES" "$modules_body" "TOOLS / COMPONENTS" "$tools_body" "$dashboard_w"
 
 echo
 apps_w="$dashboard_w"
+((apps_w > 100)) && apps_w=100
 apps_inner="$((apps_w - 4))"
 
 apps_body=""
@@ -1717,6 +1724,7 @@ elif command -v docker-compose >/dev/null 2>&1; then
 fi
 
 docker_w="$dashboard_w"
+((docker_w > 90)) && docker_w=90
 docker_body=""
 docker_body+="$(kv_lines "Docker" "$dockerv" "$((docker_w - 4))")"$'\n'
 docker_body+="$(kv_lines "Compose" "$composev" "$((docker_w - 4))")"
@@ -1757,6 +1765,7 @@ if [[ -f "$APPS" ]]; then
 fi
 
 compose_w="$dashboard_w"
+((compose_w > 100)) && compose_w=100
 compose_inner="$((compose_w - 4))"
 
 compose_body=""
