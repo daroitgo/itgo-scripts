@@ -22,7 +22,7 @@ set -o pipefail 2>/dev/null || true
 #   - status -r refreshes BOTH caches on demand
 # ==========================================================
 
-VERSION="3.12.34"
+VERSION="3.12.35"
 MODE="install"
 TARGET_USER="itgo"
 
@@ -794,7 +794,7 @@ systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $
     logsbytes="$(dir_size_bytes "$logsdir")"
 
     printf "SVC\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-      "$(trim2 "$app" 10)" \
+      "$app" \
       "$(trim2 "$svc" 72)" \
       "$hint" \
       "${fullpath:-}" \
@@ -865,7 +865,7 @@ for d in "${!DIR_SYSTEM[@]}"; do echo "$d"; done | sort | while read -r d; do
   logsbytes="${DIR_LOGSBYTES["$d"]-}"
 
   printf "CMP\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
-    "$(trim2 "$sys" 10)" \
+    "$sys" \
     "$(trim2 "$unit" 72)" \
     "$hint" \
     "$d" \
@@ -1516,9 +1516,25 @@ runtime_state_color() {
   esac
 }
 
+record_heading() {
+  local name="$1" state="$2" width="$3" colored_state line
+  name="${name:-APP}"
+  colored_state="$(runtime_state_color "${state:-unknown}")"
+
+  if (( $(visible_len "$name") + 2 + $(visible_len "$colored_state") <= width )); then
+    printf '%s  %s\n' "$name" "$colored_state"
+    return
+  fi
+
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    printf '%s\n' "$line"
+  done < <(wrap_words "$name" "$width")
+  printf '  %s\n' "$colored_state"
+}
+
 service_record() {
   local name="$1" state="$2" logs="$3" unit="$4" hint="$5" width="$6"
-  printf '%s %s\n' "$(color_state "${name:-APP}")" "$(runtime_state_color "${state:-unknown}")"
+  record_heading "$name" "$state" "$width"
   kv_lines "Unit" "${unit:-unknown}" "$width"
   kv_lines "Logs" "${logs:-n/a}" "$width"
   kv_lines "Hint" "${hint:-UNKNOWN}" "$width"
@@ -1545,7 +1561,7 @@ app_service_record() {
   log_path="${logsdir:-UNKNOWN}"
   logs="$(hr_bytes "${logsbytes:-}")"
 
-  printf '%s %s\n' "$(color_state "${app:-APP}")" "$(runtime_state_color "${state:-unknown}")"
+  record_heading "$app" "$state" "$width"
   kv_lines "Unit" "${unit:-unknown}" "$width"
   kv_lines "Path" "$install_path" "$width"
   kv_lines "Log dir" "$log_path" "$width"
@@ -1702,7 +1718,7 @@ if [[ -f "$APPS" ]]; then
     wildfly_embedded_helper "${app:-} ${unit:-}" "${fullpath:-}" && continue
     apps_count="$((apps_count + 1))"
     st="$(svc_state "$unit")"
-    [[ "$apps_count" -gt 1 ]] && apps_body+=$'\n'
+    [[ "$apps_count" -gt 1 ]] && apps_body+=$'\n\n'
     apps_body+="$(app_service_record "${app:-APP}" "${st:-unknown}" "${unit:-unknown}" "${hint:-}" "${fullpath:-}" "${logsdir:-}" "${logsbytes:-}" "$apps_inner")"
   done < <(awk -F'\t' '$1=="SVC"{print $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7}' "$APPS" 2>/dev/null)
   if [[ "${apps_count:-0}" -eq 0 ]]; then
@@ -1797,7 +1813,7 @@ if ((${#G_PROJS[@]} > 0)); then
     fi
 
     compose_count="$((compose_count + 1))"
-    [[ "$compose_count" -gt 1 ]] && compose_body+=$'\n'
+    [[ "$compose_count" -gt 1 ]] && compose_body+=$'\n\n'
     compose_body+="$(service_record "${sys:-UNKNOWN}" "${state:-unknown}" "${logs:-n/a}" "${unit:-unknown}" "${hint:-UNKNOWN}; projects: ${projs:-UNKNOWN}" "$compose_inner")"
   done < <(printf "%s\n" "${!G_PROJS[@]}" | sort)
 else
