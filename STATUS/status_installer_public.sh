@@ -22,7 +22,7 @@ set -o pipefail 2>/dev/null || true
 #   - status -r refreshes BOTH caches on demand
 # ==========================================================
 
-VERSION="3.12.35"
+VERSION="3.12.36"
 MODE="install"
 TARGET_USER="itgo"
 
@@ -631,6 +631,7 @@ app_short_from_unit() {
     pi_adm.service) echo "PI_ADM" ;;
     pi_lic.service) echo "PI_LIC" ;;
     pi_sso.service) echo "PI_SSO" ;;
+    pi_eusl.service) echo "PI_EUSL" ;;
     pi_nfz.service) echo "PI_NFZ" ;;
     pi_erec.service) echo "PI_EREC" ;;
     pi_hl7.service) echo "PI_HL7" ;;
