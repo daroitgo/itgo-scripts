@@ -37,11 +37,12 @@ set -euo pipefail 2>/dev/null || set -eu
 # - wget
 # ==========================================================
 
-VERSION="1.0.10"
+VERSION="1.0.11"
 MANIFEST_URL="https://helpdesk.itgo.com.pl/nextcloud/index.php/s/s2778Z6z4rEibLp/download"
 
 TARGET_DIR="${HOME}/UPG"
 AMCS_TARGET_DIR="${HOME}/UTILITY/AMCS"
+AMCS_VERSION_FILE="${AMCS_TARGET_DIR}/amcs-installer.version"
 AISM_TARGET_DIR="${HOME}/UTILITY/AISM"
 
 UTILITY_DIR="${HOME}/UTILITY"
@@ -142,6 +143,7 @@ cleanup_old_artifacts() {
           rm -f "$target_file"
         fi
       done
+      rm -f "$AMCS_VERSION_FILE"
       ;;
     wildfly)
       for target_file in "$@"; do
@@ -612,6 +614,18 @@ main() {
     size_human="$(format_size_gb "$target_file")"
     sizes_human+=("$size_human")
   done
+
+  # This is provenance for the local AMCS launcher: it records the exact
+  # version selected from the trusted downloader manifest only after the JAR
+  # has been downloaded successfully. It is removed with the old artifact
+  # before a replacement download starts.
+  if [ "$app_type" = "amcs" ]; then
+    (umask 077; printf '%s\n' "$selected_version" > "$AMCS_VERSION_FILE") || {
+      echo "ERROR: Nie udało się zapisać metadanych wersji AMCS: ${AMCS_VERSION_FILE}"
+      exit 1
+    }
+    chmod 0600 "$AMCS_VERSION_FILE" 2>/dev/null || true
+  fi
 
   echo
   echo "========================================"
