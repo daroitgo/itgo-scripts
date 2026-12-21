@@ -37,13 +37,13 @@ set -euo pipefail 2>/dev/null || set -eu
 # - Cleans downloaded *.sh from TMP at the end (asks).
 # - Bash backups are kept as single .bak files (no timestamp pile-up).
 # ==========================================================
-MASTER_VERSION="1.2.165"
+MASTER_VERSION="1.2.166"
 
 # >>> AUTO-MODULE-VERSIONS START >>>
 STATUS_VERSION="3.12.36"
 CLEANUP_VERSION="1.0.3"
 TSEQ_VERSION="3.12.9"
-DOWNLOADER_APP_VERSION="1.0.10"
+DOWNLOADER_APP_VERSION="1.0.11"
 UPGBUILDER_VERSION="0.1.14"
 SERVICEGUARD_VERSION="0.1.7"
 INVENTORY_VERSION="0.1.34"
@@ -2981,22 +2981,14 @@ install_amcs_local_launchers() {
   local launcher="$app_dir/AMCS"
   local node_master_host_file="$app_dir/amcs-node-master.host"
   local interface_file="$app_dir/amcs-launcher.interface"
-  local launcher_existed=0
-
-  [[ -x "$launcher" ]] && launcher_existed=1
 
   echo "[$(ts)] ACTION: install AMCS launchers into $app_dir"
   install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_USER" "$app_dir"
   install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_USER" "$resources_dir"
 
-  # A pre-interface launcher always used the profile-based invocation.  Persist
-  # that known behaviour before replacing it; a fresh installation stays unset.
-  if [[ "$launcher_existed" == "1" && ! -e "$interface_file" && ! -L "$interface_file" ]]; then
-    printf '%s\n' legacy > "$interface_file"
-    chown "$TARGET_USER:$TARGET_USER" "$interface_file" 2>/dev/null || true
-    chmod 0600 "$interface_file" 2>/dev/null || true
-    add_summary "AMCS launcher interface: migrated existing launcher to legacy"
-  fi
+  # Keep an explicit historic override intact.  A launcher without this file
+  # selects commands only for a confirmed 1.12.8 artifact; all other cases
+  # retain the profile-based legacy invocation.
 
   if [[ -n "$node_master_host" ]]; then
     printf "%s\n" "$node_master_host" > "$node_master_host_file"
@@ -3016,16 +3008,17 @@ RESOURCES_DIR="${APP_DIR}/resources"
 NODE_MASTER_HOST_FILE="${APP_DIR}/amcs-node-master.host"
 JAR_FILE="${APP_DIR}/amcs-installer.jar"
 INTERFACE_FILE="${APP_DIR}/amcs-launcher.interface"
+INSTALLER_VERSION_FILE="${APP_DIR}/amcs-installer.version"
 
 usage() {
   cat <<'EOF_USAGE'
 Usage:
   AMCS | AMCS master                 Run master.
   AMCS node [MASTER_HOST]             Run node.
-  AMCS -S|--slave|--node [MASTER_HOST]  Compatible node aliases.
+  AMCS -S|-s|-n|--slave|--node [MASTER_HOST]  Compatible node aliases.
   AMCS instruction                    Export PDF instruction (new interface).
-  AMCS interface                      Show selected launcher interface.
-  AMCS interface legacy|commands      Select interface without running the JAR.
+  AMCS interface                      Show detected or explicitly selected interface.
+  AMCS interface legacy|commands      Override interface without running the JAR.
   AMCS help | AMCS --help             Show this help.
 
 MASTER_HOST can be IPv4, hostname or FQDN; it may be saved in:
@@ -3034,10 +3027,10 @@ MASTER_HOST can be IPv4, hostname or FQDN; it may be saved in:
 headless is deliberately not exposed until its safe parameters and execution
 rules are separately approved.
 
-A fresh installation has no selected interface. Configure it explicitly with:
-  AMCS interface legacy
-or, after confirming AMCS Installer 1.12.8 from a trusted delivery source:
-  AMCS interface commands
+AMCS Installer 1.12.8 is selected automatically when its trusted downloader
+version marker or JAR manifest confirms the version. Other or uncertain JARs
+keep the legacy profile-based invocation. `interface` is only a compatibility
+override for exceptional cases.
 EOF_USAGE
 }
 
@@ -3056,11 +3049,33 @@ is_valid_master_host() {
 }
 
 selected_interface() {
-  local selected
-  [[ -e "$INTERFACE_FILE" ]] || { printf '%s\n' unconfigured; return; }
-  [[ ! -L "$INTERFACE_FILE" && -f "$INTERFACE_FILE" && -r "$INTERFACE_FILE" ]] || { printf '%s\n' invalid; return; }
-  selected="$(head -n 1 "$INTERFACE_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
-  case "$selected" in legacy|commands) printf '%s\n' "$selected" ;; *) printf '%s\n' invalid ;; esac
+  local selected version manifest
+  if [[ -e "$INTERFACE_FILE" ]]; then
+    [[ ! -L "$INTERFACE_FILE" && -f "$INTERFACE_FILE" && -r "$INTERFACE_FILE" ]] || { printf '%s\n' invalid; return; }
+    selected="$(head -n 1 "$INTERFACE_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+    case "$selected" in legacy|commands) printf '%s\n' "$selected" ;; *) printf '%s\n' invalid ;; esac
+    return
+  fi
+
+  # The downloader writes this only from its selected versions.json entry.
+  # It is preferred over archive inspection and avoids matching arbitrary JAR
+  # contents.  It must be a regular, readable file (never a symlink).
+  if [[ -f "$INSTALLER_VERSION_FILE" && ! -L "$INSTALLER_VERSION_FILE" && -r "$INSTALLER_VERSION_FILE" ]]; then
+    version="$(head -n 1 "$INSTALLER_VERSION_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+    [[ "$version" == "1.12.8" ]] && { printf '%s\n' commands; return; }
+  fi
+
+  # Fallback only to the standard JAR manifest metadata, using an exact field
+  # value.  Do not search arbitrary archive strings.  `unzip` is optional, so
+  # its absence simply retains the safe legacy behaviour.
+  if command -v unzip >/dev/null 2>&1 && [[ -f "$JAR_FILE" && -r "$JAR_FILE" ]]; then
+    manifest="$(unzip -p "$JAR_FILE" META-INF/MANIFEST.MF 2>/dev/null || true)"
+    if printf '%s\n' "$manifest" | tr -d '\r' | grep -qx 'Implementation-Version: 1\.12\.8'; then
+      printf '%s\n' commands
+      return
+    fi
+  fi
+  printf '%s\n' legacy
 }
 
 set_interface() {
@@ -3088,7 +3103,7 @@ require_readable_jar() {
 require_selected_interface() {
   local selected
   selected="$(selected_interface)"
-  case "$selected" in legacy|commands) printf '%s\n' "$selected" ;; unconfigured) echo "[ERROR] Interfejs AMCS nie został skonfigurowany. Użyj: AMCS interface legacy|commands" >&2; return 1 ;; *) echo "[ERROR] Niepoprawna lub niedostępna konfiguracja interfejsu: $INTERFACE_FILE" >&2; return 1 ;; esac
+  case "$selected" in legacy|commands) printf '%s\n' "$selected" ;; *) echo "[ERROR] Niepoprawna lub niedostępna konfiguracja interfejsu: $INTERFACE_FILE" >&2; return 1 ;; esac
 }
 
 run_legacy_master() { exec java -Dspring.profiles.active=main -Dapplication.installer.resources.dir="$RESOURCES_DIR" -Dapplication.installer.master.cluster-port=5701 -Dserver.port=8090 -jar "$JAR_FILE"; }
@@ -3109,7 +3124,7 @@ case "$mode" in
     esac
     exit 0
     ;;
-  node|-S|--slave|--node)
+  node|-S|-s|-n|--slave|--node)
     shift || true; master_host="${1:-}"
     [[ -n "$master_host" && "$master_host" != -* ]] && shift || true
     [[ -n "$master_host" ]] || master_host="$(head -n 1 "$NODE_MASTER_HOST_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
