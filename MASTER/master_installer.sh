@@ -37,7 +37,7 @@ set -euo pipefail 2>/dev/null || set -eu
 # - Cleans downloaded *.sh from TMP at the end (asks).
 # - Bash backups are kept as single .bak files (no timestamp pile-up).
 # ==========================================================
-MASTER_VERSION="1.2.164"
+MASTER_VERSION="1.2.165"
 
 # >>> AUTO-MODULE-VERSIONS START >>>
 STATUS_VERSION="3.12.36"
@@ -2918,19 +2918,26 @@ run_module_as_itgo() {
   sudo -H -u "$TARGET_USER" bash "$script" "$@"
 }
 
-is_valid_amcs_ipv4() {
-  local ip="${1:-}"
-  local a b c d part
+is_valid_amcs_master_host() {
+  local host="${1:-}"
+  local a b c d part label
+  local -a labels
 
-  [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || return 1
+  [[ -n "$host" && ${#host} -le 253 && "$host" != .* && "$host" != *. ]] || return 1
+  if [[ "$host" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+    IFS='.' read -r a b c d <<< "$host"
+    for part in "$a" "$b" "$c" "$d"; do
+      [[ "$part" =~ ^[0-9]+$ ]] || return 1
+      ((part >= 0 && part <= 255)) || return 1
+    done
+    return 0
+  fi
 
-  IFS='.' read -r a b c d <<< "$ip"
-  for part in "$a" "$b" "$c" "$d"; do
-    [[ "$part" =~ ^[0-9]+$ ]] || return 1
-    ((part >= 0 && part <= 255)) || return 1
+  [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+  IFS='.' read -r -a labels <<< "$host"
+  for label in "${labels[@]}"; do
+    [[ -n "$label" && ${#label} -le 63 && "$label" != -* && "$label" != *- ]] || return 1
   done
-
-  return 0
 }
 
 prompt_amcs_node_master_host() {
@@ -2943,9 +2950,9 @@ prompt_amcs_node_master_host() {
 
   while true; do
     if [[ -n "$current" ]]; then
-      printf "AMCS node/slave: IP instalacji MASTER [%s] (Enter = zostaw): " "$current" >&2
+      printf "AMCS node/slave: host instalacji MASTER [%s] (Enter = zostaw): " "$current" >&2
     else
-      printf "AMCS node/slave: podaj IP instalacji MASTER (Enter = pomiń, później użyj: AMCS -S <IP>): " >&2
+      printf "AMCS node/slave: podaj host instalacji MASTER (Enter = pomiń, później użyj: AMCS -S <host>): " >&2
     fi
 
     read -r ans || true
@@ -2958,12 +2965,12 @@ prompt_amcs_node_master_host() {
       return 0
     fi
 
-    if is_valid_amcs_ipv4 "$ans"; then
+    if is_valid_amcs_master_host "$ans"; then
       printf "%s\n" "$ans"
       return 0
     fi
 
-    echo "[$(ts)] WARN: podaj poprawny adres IPv4, np. 10.10.10.150, albo Enter żeby pominąć." >&2
+    echo "[$(ts)] WARN: podaj poprawny IPv4 albo hostname/FQDN, np. amcs-master.example.local, albo Enter żeby pominąć." >&2
   done
 }
 
@@ -2973,10 +2980,23 @@ install_amcs_local_launchers() {
   local resources_dir="$app_dir/resources"
   local launcher="$app_dir/AMCS"
   local node_master_host_file="$app_dir/amcs-node-master.host"
+  local interface_file="$app_dir/amcs-launcher.interface"
+  local launcher_existed=0
+
+  [[ -x "$launcher" ]] && launcher_existed=1
 
   echo "[$(ts)] ACTION: install AMCS launchers into $app_dir"
   install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_USER" "$app_dir"
   install -d -m 0755 -o "$TARGET_USER" -g "$TARGET_USER" "$resources_dir"
+
+  # A pre-interface launcher always used the profile-based invocation.  Persist
+  # that known behaviour before replacing it; a fresh installation stays unset.
+  if [[ "$launcher_existed" == "1" && ! -e "$interface_file" && ! -L "$interface_file" ]]; then
+    printf '%s\n' legacy > "$interface_file"
+    chown "$TARGET_USER:$TARGET_USER" "$interface_file" 2>/dev/null || true
+    chmod 0600 "$interface_file" 2>/dev/null || true
+    add_summary "AMCS launcher interface: migrated existing launcher to legacy"
+  fi
 
   if [[ -n "$node_master_host" ]]; then
     printf "%s\n" "$node_master_host" > "$node_master_host_file"
@@ -2994,90 +3014,123 @@ set -euo pipefail 2>/dev/null || set -eu
 APP_DIR="${HOME}/UTILITY/AMCS"
 RESOURCES_DIR="${APP_DIR}/resources"
 NODE_MASTER_HOST_FILE="${APP_DIR}/amcs-node-master.host"
+JAR_FILE="${APP_DIR}/amcs-installer.jar"
+INTERFACE_FILE="${APP_DIR}/amcs-launcher.interface"
 
 usage() {
   cat <<'EOF_USAGE'
 Usage:
-  AMCS
-      Run AMCS installer in main mode.
+  AMCS | AMCS master                 Run master.
+  AMCS node [MASTER_HOST]             Run node.
+  AMCS -S|--slave|--node [MASTER_HOST]  Compatible node aliases.
+  AMCS instruction                    Export PDF instruction (new interface).
+  AMCS interface                      Show selected launcher interface.
+  AMCS interface legacy|commands      Select interface without running the JAR.
+  AMCS help | AMCS --help             Show this help.
 
-  AMCS -S [MASTER_IP]
-  AMCS --slave [MASTER_IP]
-  AMCS --node [MASTER_IP]
-      Run AMCS installer in node/slave mode.
-      MASTER_IP can be provided as an argument or stored in:
-      ~/UTILITY/AMCS/amcs-node-master.host
+MASTER_HOST can be IPv4, hostname or FQDN; it may be saved in:
+~/UTILITY/AMCS/amcs-node-master.host
+
+headless is deliberately not exposed until its safe parameters and execution
+rules are separately approved.
+
+A fresh installation has no selected interface. Configure it explicitly with:
+  AMCS interface legacy
+or, after confirming AMCS Installer 1.12.8 from a trusted delivery source:
+  AMCS interface commands
 EOF_USAGE
 }
 
-is_valid_ipv4() {
-  local ip="${1:-}"
-  local a b c d part
-
-  [[ "$ip" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || return 1
-
-  IFS='.' read -r a b c d <<< "$ip"
-  for part in "$a" "$b" "$c" "$d"; do
-    [[ "$part" =~ ^[0-9]+$ ]] || return 1
-    ((part >= 0 && part <= 255)) || return 1
-  done
-
-  return 0
+is_valid_master_host() {
+  local host="${1:-}" a b c d part
+  local -a labels
+  [[ -n "$host" && ${#host} -le 253 && "$host" != .* && "$host" != *. ]] || return 1
+  if [[ "$host" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+    IFS='.' read -r a b c d <<< "$host"
+    for part in "$a" "$b" "$c" "$d"; do [[ "$part" =~ ^[0-9]+$ ]] && ((part >= 0 && part <= 255)) || return 1; done
+    return 0
+  fi
+  [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+  IFS='.' read -r -a labels <<< "$host"
+  for part in "${labels[@]}"; do [[ -n "$part" && ${#part} -le 63 && "$part" != -* && "$part" != *- ]] || return 1; done
 }
 
-cd "$APP_DIR"
+selected_interface() {
+  local selected
+  [[ -e "$INTERFACE_FILE" ]] || { printf '%s\n' unconfigured; return; }
+  [[ ! -L "$INTERFACE_FILE" && -f "$INTERFACE_FILE" && -r "$INTERFACE_FILE" ]] || { printf '%s\n' invalid; return; }
+  selected="$(head -n 1 "$INTERFACE_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+  case "$selected" in legacy|commands) printf '%s\n' "$selected" ;; *) printf '%s\n' invalid ;; esac
+}
 
+set_interface() {
+  local selected="${1:-}"
+  case "$selected" in legacy|commands) ;; *) echo "[ERROR] Interfejs musi być: legacy albo commands." >&2; return 2 ;; esac
+  [[ ! -L "$INTERFACE_FILE" ]] || { echo "[ERROR] Konfiguracja interfejsu nie może być dowiązaniem symbolicznym: $INTERFACE_FILE" >&2; return 1; }
+  (umask 077; printf '%s\n' "$selected" > "$INTERFACE_FILE") || { echo "[ERROR] Nie można zapisać konfiguracji interfejsu: $INTERFACE_FILE" >&2; return 1; }
+  chmod 0600 "$INTERFACE_FILE" 2>/dev/null || true
+  echo "[INFO] AMCS launcher interface: $selected"
+}
+
+require_readable_jar() {
+  if [[ ! -e "$JAR_FILE" ]]; then
+    echo "[ERROR] Brak JAR-a AMCS: $JAR_FILE" >&2
+  elif [[ ! -f "$JAR_FILE" ]]; then
+    echo "[ERROR] Ścieżka JAR-a AMCS nie jest zwykłym plikiem: $JAR_FILE" >&2
+  elif [[ ! -r "$JAR_FILE" ]]; then
+    echo "[ERROR] Brak prawa odczytu JAR-a AMCS: $JAR_FILE" >&2
+  else
+    return 0
+  fi
+  return 1
+}
+
+require_selected_interface() {
+  local selected
+  selected="$(selected_interface)"
+  case "$selected" in legacy|commands) printf '%s\n' "$selected" ;; unconfigured) echo "[ERROR] Interfejs AMCS nie został skonfigurowany. Użyj: AMCS interface legacy|commands" >&2; return 1 ;; *) echo "[ERROR] Niepoprawna lub niedostępna konfiguracja interfejsu: $INTERFACE_FILE" >&2; return 1 ;; esac
+}
+
+run_legacy_master() { exec java -Dspring.profiles.active=main -Dapplication.installer.resources.dir="$RESOURCES_DIR" -Dapplication.installer.master.cluster-port=5701 -Dserver.port=8090 -jar "$JAR_FILE"; }
+run_legacy_node() { exec java -Dspring.profiles.active=node -Dapplication.installer.resources.dir="$RESOURCES_DIR" -Dapplication.installer.master.host="$1" -Dapplication.installer.master.cluster-port=5701 -Dapplication.installer.master.resources-port=8090 -jar "$JAR_FILE"; }
+run_command_master() { exec java -Dapplication.installer.resources.dir="$RESOURCES_DIR" -Dapplication.installer.master.cluster-port=5701 -Dserver.port=8090 -jar "$JAR_FILE" master; }
+run_command_node() { exec java -Dapplication.installer.resources.dir="$RESOURCES_DIR" -Dapplication.installer.master.host="$1" -Dapplication.installer.master.cluster-port=5701 -Dapplication.installer.master.resources-port=8090 -jar "$JAR_FILE" node; }
+run_command_instruction() { exec java -Dapplication.installer.resources.dir="$RESOURCES_DIR" -jar "$JAR_FILE" instruction; }
+
+cd "$APP_DIR"
 mode="${1:-}"
 case "$mode" in
-  -h|--help)
-    usage
+  -h|--help|help) usage; exit 0 ;;
+  interface)
+    case "${2:-}" in
+      "") echo "AMCS launcher interface: $(selected_interface)" ;;
+      legacy|commands) set_interface "$2" ;;
+      *) echo "[ERROR] Użycie: AMCS interface [legacy|commands]" >&2; exit 2 ;;
+    esac
     exit 0
     ;;
-
-  -S|--slave|--node)
-    shift || true
-    master_host=""
-
-    if [[ -n "${1:-}" && "${1:-}" != -* ]]; then
-      master_host="$1"
-      shift || true
-    elif [[ -f "$NODE_MASTER_HOST_FILE" ]]; then
-      master_host="$(head -n 1 "$NODE_MASTER_HOST_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
-    fi
-
-    if [[ -z "$master_host" ]]; then
-      echo "[ERROR] Brak IP instalacji MASTER dla trybu node/slave." >&2
-      echo "[INFO] Podaj IP jako argument, np.: AMCS -S 10.10.10.150" >&2
-      echo "[INFO] Albo zapisz IP w: $NODE_MASTER_HOST_FILE" >&2
-      exit 1
-    fi
-
-    if ! is_valid_ipv4 "$master_host"; then
-      echo "[ERROR] Niepoprawny adres IPv4 instalacji MASTER dla trybu node/slave: $master_host" >&2
-      echo "[INFO] Podaj IP jako argument, np.: AMCS -S 10.10.10.150" >&2
-      echo "[INFO] Albo popraw IP w: $NODE_MASTER_HOST_FILE" >&2
-      exit 1
-    fi
-
-    exec java \
-      -Dspring.profiles.active=node \
-      -Dapplication.installer.resources.dir="$RESOURCES_DIR" \
-      -Dapplication.installer.master.host="$master_host" \
-      -Dapplication.installer.master.cluster-port=5701 \
-      -Dapplication.installer.master.resources-port=8090 \
-      -jar amcs-installer.jar \
-      "$@"
+  node|-S|--slave|--node)
+    shift || true; master_host="${1:-}"
+    [[ -n "$master_host" && "$master_host" != -* ]] && shift || true
+    [[ -n "$master_host" ]] || master_host="$(head -n 1 "$NODE_MASTER_HOST_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+    if ! is_valid_master_host "$master_host"; then echo "[ERROR] Niepoprawny lub brakujący host MASTER dla node: ${master_host:-<brak>}" >&2; exit 1; fi
+    selected="$(require_selected_interface)" || exit 1
+    require_readable_jar || exit 1
+    case "$selected" in commands) run_command_node "$master_host" ;; legacy) run_legacy_node "$master_host" ;; esac
     ;;
-
-  *)
-    exec java \
-      -Dspring.profiles.active=main \
-      -Dapplication.installer.resources.dir="$RESOURCES_DIR" \
-      -Dapplication.installer.master.cluster-port=5701 \
-      -Dserver.port=8090 \
-      -jar amcs-installer.jar \
-      "$@"
+  ""|master)
+    selected="$(require_selected_interface)" || exit 1
+    require_readable_jar || exit 1
+    case "$selected" in commands) run_command_master ;; legacy) run_legacy_master ;; esac
     ;;
+  instruction)
+    selected="$(require_selected_interface)" || exit 1
+    [[ "$selected" == commands ]] || { echo "[ERROR] instruction wymaga interfejsu commands." >&2; exit 1; }
+    require_readable_jar || exit 1
+    run_command_instruction
+    ;;
+  headless) echo "[ERROR] headless nie jest udostępniony bez zatwierdzonych zasad wykonania." >&2; exit 2 ;;
+  *) echo "[ERROR] Nieznana komenda: $mode" >&2; usage >&2; exit 2 ;;
 esac
 EOF_AMCS_LAUNCHER
 
@@ -3618,7 +3671,19 @@ configure_amcs_firewall_public() {
 
 install_amcs_step() {
   if [[ "$UPDATE_ONLY_MODE" == "1" ]]; then
-    add_summary "AMCS: skip (update-only mode)"
+    if have_user; then
+      UTILITY_DIR="${UTILITY_DIR:-$ITGO_HOME/UTILITY}"
+      if [[ -x "$UTILITY_DIR/AMCS/AMCS" ]]; then
+        # Refresh only the managed launcher.  The host file, JAR, runtime and
+        # firewall are intentionally untouched during master-update.
+        install_amcs_local_launchers ""
+        add_summary "AMCS: launcher refreshed (update-only mode; runtime/config unchanged)"
+      else
+        add_summary "AMCS: skip (no existing launcher in update-only mode)"
+      fi
+    else
+      add_summary "AMCS: skip (target user missing in update-only mode)"
+    fi
     return 0
   fi
 
@@ -3633,7 +3698,7 @@ install_amcs_step() {
   UTILITY_DIR="${UTILITY_DIR:-$ITGO_HOME/UTILITY}"
   TMP_DIR="${TMP_DIR:-$UTILITY_DIR/TMP}"
 
-  if prompt_yn "MODUŁ: AMCS (~/UTILITY/AMCS + resources + launcher AMCS/main+slave + firewall public 8090/5701)?" "Y"; then
+  if prompt_yn "MODUŁ: AMCS (~/UTILITY/AMCS + resources + launcher AMCS master/node + firewall public 8090/5701)?" "Y"; then
     local amcs_node_master_host=""
     ensure_amcs_java_runtime
     amcs_node_master_host="$(prompt_amcs_node_master_host)"
