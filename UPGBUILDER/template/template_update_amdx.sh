@@ -24,7 +24,7 @@ TARGET_USER="{{TARGET_USER}}"
 
 SRC_DIR="{{DOCKER_DIR}}"
 UPG_DIR="/home/itgo/UPG/EDM"
-AMDX_PACKAGE_DIR="/home/itgo/UTILITY/AMCS/resources/resources"
+AMCS_LOG_DIR="/home/itgo/UTILITY/AMCS/resources/logs"
 BACKUP_ROOT="/home/itgo/BACKUP"
 APP_LOG_DIR="{{APP_LOG_DIR}}"
 
@@ -36,24 +36,6 @@ TODAY_LOG="$(date +%F)"
 NOW_LOG="$(date +%H%M%S)"
 RUN_LOG_DIR="${BASE_LOG_DIR}/${TODAY_LOG}"
 LOG_FILE="${RUN_LOG_DIR}/run_${NOW_LOG}.log"
-
-mkdir -p "${RUN_LOG_DIR}"
-exec > >(tee -a "$LOG_FILE") 2>&1
-
-echo "========================================================================"
-echo "[INFO] Start skryptu      : $(basename "$0")"
-echo "[INFO] Wersja updatera   : ${UPDATER_VERSION}"
-echo "[INFO] Wersja template   : ${TEMPLATE_VERSION}"
-echo "[INFO] Wersja UPGbuilder : ${UPGBUILDER_VERSION}"
-echo "[INFO] Rule              : ${RULE_NAME}"
-echo "[INFO] Log               : $LOG_FILE"
-echo "[INFO] Data              : $(date '+%F %T')"
-echo "[INFO] Użytkownik        : $(whoami)"
-echo "[INFO] Host              : $(hostname)"
-echo "[INFO] SRC_DIR           : $SRC_DIR"
-echo "[INFO] UPG_DIR           : $UPG_DIR"
-echo "[INFO] APP_LOG_DIR       : $APP_LOG_DIR"
-echo "========================================================================"
 
 ask_continue() {
   local msg="${1:-Wystąpił błąd. Kontynuować dalsze kroki?}"
@@ -377,49 +359,93 @@ step_move_upg_backup_files() {
   step_cleanup_old_amcs_backups
 }
 
-step_write_edm_version() {
-  local latest_record latest_package package_name edm_version env_file tmp_env env_mode
+detect_amdx_version_from_amcs_logs() {
+  local log_file line timestamp version normalized_timestamp candidate_file result rc log_pattern
 
-  echo "[5/8] Zapisuję EDM_VERSION do ${UPG_DIR}/.env"
+  log_pattern='^([0-9]{4}-[0-9]{2}-[0-9]{2}[[:space:]][0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3})[[:space:]].*Register[[:space:]]resource:[[:space:]]ResourceInfo\([^)]*relativeLocation=amdx-install-package-([0-9][0-9.A-Za-z_-]*)\.amp,[[:space:]]*origin=UPLOADED\)[[:space:]]*-[[:space:]]*$'
 
-  if [[ ! -d "$AMDX_PACKAGE_DIR" ]]; then
-    echo "[ERROR] Brak katalogu pakietów AMDX: ${AMDX_PACKAGE_DIR}" >&2
+  if [[ ! -d "$AMCS_LOG_DIR" ]]; then
+    echo "[WARN] Brak katalogu logów AMCS: ${AMCS_LOG_DIR}" >&2
     return 1
   fi
+
+  if ! candidate_file="$(mktemp "${TMPDIR:-/tmp}/amdx-log-candidates.XXXXXX")"; then
+    echo "[ERROR] Nie udało się utworzyć pliku tymczasowego dla analizy logów AMCS." >&2
+    return 1
+  fi
+
+  # Nie zakładamy nazwy ani schematu rotacji. Analizujemy zwykłe pliki bezpośrednio
+  # w potwierdzonym katalogu logów AMCS i akceptujemy wyłącznie pełny wpis rejestracji
+  # pakietu AMDX. Dzięki temu inne produkty i inne typy komunikatów nie są kandydatami.
+  while IFS= read -r -d '' log_file; do
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" =~ $log_pattern ]]; then
+        timestamp="${BASH_REMATCH[1]}"
+        version="${BASH_REMATCH[2]}"
+        normalized_timestamp="$(LC_ALL=C date -d "${timestamp:0:19}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || true)"
+        if [[ "$normalized_timestamp" == "${timestamp:0:19}" && "$version" =~ ^[0-9][0-9.A-Za-z_-]*$ ]]; then
+          printf '%s\t%s\n' "$timestamp" "$version" >>"$candidate_file"
+        fi
+      fi
+    done <"$log_file"
+  done < <(find "$AMCS_LOG_DIR" -mindepth 1 -maxdepth 1 -type f -print0 2>/dev/null)
+
+  if [[ ! -s "$candidate_file" ]]; then
+    rm -f "$candidate_file"
+    return 1
+  fi
+
+  result="$(sort -t $'\t' -k1,1 -k2,2 "$candidate_file" | awk -F '\t' '
+    NR == 1 { timestamp = $1 }
+    $1 == timestamp { versions[$2] = 1; next }
+    { exit }
+    END {
+      for (version in versions) {
+        count++
+        selected = version
+      }
+      if (count == 1) print selected
+      else exit 2
+    }
+  ')"
+  rc=$?
+  rm -f "$candidate_file"
+
+  if ((rc == 2)); then
+    echo "[WARN] Niejednoznaczne wersje AMDX dla najstarszego timestampu rejestracji w logach AMCS." >&2
+    return 2
+  fi
+  if ((rc != 0)) || [[ -z "$result" ]]; then
+    return 1
+  fi
+
+  printf '%s\n' "$result"
+}
+
+step_write_edm_version() {
+  local edm_version env_file tmp_env env_mode detect_rc
+
+  echo "[5/8] Zapisuję EDM_VERSION do ${UPG_DIR}/.env"
 
   if [[ ! -d "$UPG_DIR" ]]; then
     echo "[ERROR] Brak katalogu UPG: ${UPG_DIR}" >&2
     return 1
   fi
 
-  latest_record="$(
-    find "$AMDX_PACKAGE_DIR" \
-      -mindepth 1 \
-      -maxdepth 1 \
-      -type f \
-      -name 'package_AMDX_*.amp' \
-      -printf '%T@ %p\n' 2>/dev/null |
-      sort -nr |
-      head -n 1 ||
-      true
-  )"
-  if [[ -z "$latest_record" ]]; then
-    echo "[ERROR] Nie znaleziono plików package_AMDX_*.amp w ${AMDX_PACKAGE_DIR}" >&2
-    return 1
+  if edm_version="$(detect_amdx_version_from_amcs_logs)"; then
+    :
+  else
+    detect_rc=$?
+    if ((detect_rc == 2)); then
+      echo "[WARN] EDM_VERSION nie został zmieniony z powodu niejednoznacznego wpisu AMDX."
+    else
+      echo "[WARN] Nie znaleziono poprawnego wpisu rejestracji paczki AMDX; EDM_VERSION nie został zmieniony."
+    fi
+    return 0
   fi
 
-  latest_package="${latest_record#* }"
-  package_name="$(basename "$latest_package")"
-  edm_version="${package_name#package_AMDX_}"
-  edm_version="${edm_version%.amp}"
-
-  if [[ -z "$edm_version" || ! "$edm_version" =~ ^[0-9][0-9.A-Za-z_-]*$ ]]; then
-    echo "[ERROR] Nieprawidłowa wersja wyodrębniona z pakietu: ${package_name}" >&2
-    return 1
-  fi
-
-  echo "[INFO] Wybrany pakiet AMDX : ${latest_package}"
-  echo "[INFO] Wykryta wersja EDM  : ${edm_version}"
+  echo "[INFO] Najstarsza rejestracja paczki AMDX: ${edm_version}"
+  echo "[INFO] Wykryta wersja EDM              : ${edm_version}"
 
   env_file="${UPG_DIR}/.env"
   if [[ -e "$env_file" && ! -f "$env_file" ]]; then
@@ -620,18 +646,42 @@ step_compose_pull_quiet_summary() {
   rm -f "$tmp_before" "$tmp_after" "$tmp_pairs" "$pull_log" "$services_log"
 }
 
-run_step "Guard: docelowy Compose zatrzymany"         step_guard_compose_stopped
-run_step "Czyszczenie logów aplikacyjnych"            step_clear_logs
-run_step "Backup źródła AMDX"                         step_backup_src
-run_step "Czyszczenie starych backupów"               step_cleanup_old_backups
-run_step "Przenoszenie plików *.backup z UPG"         step_move_upg_backup_files
-run_required_step "Zapis EDM_VERSION"                 step_write_edm_version
-run_step "Deploy UPG -> katalog aplikacji"            step_deploy_upg
-run_step "Docker cleanup + restart (interaktywnie)"   step_docker_cleanup_and_restart
-run_step "Compose pull (bez spamu) + podsumowanie"    step_compose_pull_quiet_summary
+main() {
+  mkdir -p "${RUN_LOG_DIR}"
+  exec > >(tee -a "$LOG_FILE") 2>&1
 
-echo
-echo "[INFO] Zakończono skrypt : $(date '+%F %T')"
-echo "[INFO] Wersja updatera   : ${UPDATER_VERSION}"
-echo "[INFO] Log zapisany w    : $LOG_FILE"
-echo "========================================================================"
+  echo "========================================================================"
+  echo "[INFO] Start skryptu      : $(basename "$0")"
+  echo "[INFO] Wersja updatera   : ${UPDATER_VERSION}"
+  echo "[INFO] Wersja template   : ${TEMPLATE_VERSION}"
+  echo "[INFO] Wersja UPGbuilder : ${UPGBUILDER_VERSION}"
+  echo "[INFO] Rule              : ${RULE_NAME}"
+  echo "[INFO] Log               : $LOG_FILE"
+  echo "[INFO] Data              : $(date '+%F %T')"
+  echo "[INFO] Użytkownik        : $(whoami)"
+  echo "[INFO] Host              : $(hostname)"
+  echo "[INFO] SRC_DIR           : $SRC_DIR"
+  echo "[INFO] UPG_DIR           : $UPG_DIR"
+  echo "[INFO] APP_LOG_DIR       : $APP_LOG_DIR"
+  echo "========================================================================"
+
+  run_step "Guard: docelowy Compose zatrzymany"         step_guard_compose_stopped
+  run_step "Czyszczenie logów aplikacyjnych"            step_clear_logs
+  run_step "Backup źródła AMDX"                         step_backup_src
+  run_step "Czyszczenie starych backupów"               step_cleanup_old_backups
+  run_step "Przenoszenie plików *.backup z UPG"         step_move_upg_backup_files
+  run_step "Zapis EDM_VERSION"                          step_write_edm_version
+  run_step "Deploy UPG -> katalog aplikacji"            step_deploy_upg
+  run_step "Docker cleanup + restart (interaktywnie)"   step_docker_cleanup_and_restart
+  run_step "Compose pull (bez spamu) + podsumowanie"    step_compose_pull_quiet_summary
+
+  echo
+  echo "[INFO] Zakończono skrypt : $(date '+%F %T')"
+  echo "[INFO] Wersja updatera   : ${UPDATER_VERSION}"
+  echo "[INFO] Log zapisany w    : $LOG_FILE"
+  echo "========================================================================"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
