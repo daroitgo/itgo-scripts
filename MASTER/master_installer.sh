@@ -37,7 +37,7 @@ set -euo pipefail 2>/dev/null || set -eu
 # - Cleans downloaded *.sh from TMP at the end (asks).
 # - Bash backups are kept as single .bak files (no timestamp pile-up).
 # ==========================================================
-MASTER_VERSION="1.2.167"
+MASTER_VERSION="1.2.168"
 
 # >>> AUTO-MODULE-VERSIONS START >>>
 STATUS_VERSION="3.12.36"
@@ -1800,35 +1800,45 @@ ensure_acls_block() {
     fi
   fi
 
-  install_acl_refresh_mechanism
 }
 
 install_acl_refresh_mechanism() {
   local helper="/usr/local/sbin/itgo-refresh-acl"
   local sudoers_file="/etc/sudoers.d/itgo-refresh-acl"
   local sudoers_tmp=""
-  local bp="$ITGO_HOME/.bash_profile"
+  local bp="$ITGO_HOME/.bash_profile" profile="$ITGO_HOME/.profile" shell_file
   local block_start="# >>> ITGO ACL REFRESH (auto) >>>"
   local block_end="# <<< ITGO ACL REFRESH (auto) <<<"
 
   install -d -m 0755 -o root -g root /usr/local/sbin
   cat > "$helper" <<EOF_ITGO_ACL_REFRESH_HELPER
 #!/usr/bin/env bash
-set -euo pipefail 2>/dev/null || set -eu
-
-if [[ "\$#" -ne 0 ]]; then
-  exit 2
-fi
-
+set -u
+[[ "\$#" -eq 0 ]] || { echo "ACL refresh: ERROR: arguments are not accepted." >&2; exit 2; }
 if ! command -v setfacl >/dev/null 2>&1; then
-  exit 0
+  echo "ACL refresh: ERROR: setfacl is unavailable; no ACL changes were made." >&2
+  exit 127
 fi
-
-setfacl -R -m u:${TARGET_USER}:rwx /srv
-setfacl -R -d -m u:${TARGET_USER}:rwx /srv
+rc=0
+run_acl() {
+  echo "ACL refresh: RUN: setfacl \$*"
+  if setfacl "\$@"; then
+    echo "ACL refresh: OK: setfacl \$*"
+  else
+    status=\$?
+    echo "ACL refresh: ERROR (exit \$status): setfacl \$*" >&2
+    rc=1
+  fi
+}
+run_acl -R -m u:${TARGET_USER}:rwx /srv
+run_acl -R -d -m u:${TARGET_USER}:rwx /srv
 if [[ -f /etc/amms.conf ]]; then
-  setfacl -m u:${TARGET_USER}:rw /etc/amms.conf
+  run_acl -m u:${TARGET_USER}:rw /etc/amms.conf
+else
+  echo "ACL refresh: ERROR: /etc/amms.conf is absent; its ACL was not changed." >&2
+  rc=1
 fi
+exit "\$rc"
 EOF_ITGO_ACL_REFRESH_HELPER
   chown root:root "$helper"
   chmod 0755 "$helper"
@@ -1847,16 +1857,28 @@ EOF_ITGO_ACL_REFRESH_SUDOERS
   chown root:root "$sudoers_file"
   chmod 0440 "$sudoers_file"
 
-  touch "$bp"
-  safe_backup "$bp"
-  remove_block_from_file "$bp" "$block_start" "$block_end"
-  printf "\n%s\nif [[ \$- == *i* ]]; then\n  sudo -n /usr/local/sbin/itgo-refresh-acl >/dev/null 2>&1 || true\nfi\n%s\n" "$block_start" "$block_end" >> "$bp"
-  chown "$TARGET_USER:$TARGET_USER" "$bp" 2>/dev/null || true
-  chmod 0644 "$bp" 2>/dev/null || true
+  for shell_file in "$bp" "$profile"; do
+    touch "$shell_file"
+    safe_backup "$shell_file"
+    remove_block_from_file "$shell_file" "$block_start" "$block_end"
+    cat >> "$shell_file" <<EOF_ITGO_ACL_REFRESH_PROFILE
+
+$block_start
+if [[ \$- == *i* ]] && [[ -n "\${SSH_CONNECTION:-}\${SSH_CLIENT:-}\${SSH_TTY:-}" ]] && [[ "\$(id -un 2>/dev/null || true)" == "${TARGET_USER}" ]] && [[ -z "\${ITGO_SSH_ACL_REFRESH_DONE:-}" ]]; then
+  export ITGO_SSH_ACL_REFRESH_DONE=1
+  if ! sudo -n /usr/local/sbin/itgo-refresh-acl; then
+    echo "ACL refresh: WARN: completed with errors or could not use restricted sudo; login continues." >&2
+  fi
+fi
+$block_end
+EOF_ITGO_ACL_REFRESH_PROFILE
+    chown "$TARGET_USER:$TARGET_USER" "$shell_file" 2>/dev/null || true
+    chmod 0644 "$shell_file" 2>/dev/null || true
+  done
 
   add_summary "ACL refresh installed: /usr/local/sbin/itgo-refresh-acl"
   add_summary "ACL refresh sudoers installed: /etc/sudoers.d/itgo-refresh-acl"
-  add_summary "ACL refresh enabled in ~/.bash_profile"
+  add_summary "ACL refresh enabled in ~/.bash_profile and ~/.profile (interactive SSH only)"
 }
 
 docker_load_os_release() {
@@ -4463,7 +4485,7 @@ BEOF
 }
 
 restore_master_shell_settings() {
-  local bp br bl launcher_dir install_launcher modules_launcher tools_launcher update_launcher
+  local bp profile br bl launcher_dir install_launcher modules_launcher tools_launcher update_launcher
   local legacy_install_launcher="/usr/local/bin/master-install"
   local legacy_update_launcher="/usr/local/bin/master-update"
   local acl_refresh_helper="/usr/local/sbin/itgo-refresh-acl"
@@ -4501,6 +4523,7 @@ restore_master_shell_settings() {
   fi
 
   bp="$ITGO_HOME/.bash_profile"
+  profile="$ITGO_HOME/.profile"
   br="$ITGO_HOME/.bashrc"
   bl="$ITGO_HOME/.bash_logout"
   launcher_dir="$ITGO_HOME/UTILITY/MASTER"
@@ -4517,6 +4540,13 @@ restore_master_shell_settings() {
     remove_block_from_file "$bp" "$path_start" "$path_end"
     chown "$TARGET_USER:$TARGET_USER" "$bp" 2>/dev/null || true
     chmod 0644 "$bp" 2>/dev/null || true
+  fi
+
+  if [[ -f "$profile" ]]; then
+    safe_backup "$profile"
+    remove_block_from_file "$profile" "$acl_refresh_start" "$acl_refresh_end"
+    chown "$TARGET_USER:$TARGET_USER" "$profile" 2>/dev/null || true
+    chmod 0644 "$profile" 2>/dev/null || true
   fi
 
   if [[ -f "$br" ]]; then
@@ -5514,6 +5544,7 @@ main() {
     fi
 
     section "TOOLS-ONLY - TOOLS, AMCS, AISM"
+    install_acl_refresh_mechanism || { echo "[$(ts)] ERROR: cannot maintain SSH ACL refresh."; print_summary; exit 1; }
     if prompt_yn "MODUŁ: TOOLS/cp-upg (lokalny helper kopiowania produkcji do ~/UPG/EDM, ZM, MPI, P1ADAPTER)?" "Y"; then
       install_cp_upg_step
     else
@@ -5563,6 +5594,7 @@ main() {
     fi
 
     install_master_launcher
+    install_acl_refresh_mechanism || { echo "[$(ts)] ERROR: cannot maintain SSH ACL refresh."; print_summary; exit 1; }
 
     detected_modules="$(detect_installed_modules)"
     print_detected_modules_summary "$detected_modules"
@@ -5743,6 +5775,7 @@ main() {
   fi
 
   install_master_launcher
+  install_acl_refresh_mechanism || { echo "[$(ts)] ERROR: cannot maintain SSH ACL refresh."; print_summary; exit 1; }
 
   section "SEKCJA 2/9 - NARZĘDZIA SYSTEMOWE"
   if prompt_yn "KROK: sprawdzić nano, mc, rsync, dos2unix, jq, wget, curl, unzip, openssl, python3 i doinstalować brakujące?" "Y"; then
